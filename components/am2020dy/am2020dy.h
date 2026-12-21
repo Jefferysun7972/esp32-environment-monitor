@@ -26,6 +26,7 @@ extern "C" {
 #define AM2020DY_CMD_READ_PRODUCT_NAME    0x2E
 
 #define AM2020DY_FRAME_HEAD               0x11
+#define AM2020DY_FRAME_HEAD_RSP           0x16
 
 typedef struct {
     uint16_t tvoc;

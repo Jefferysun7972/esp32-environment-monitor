@@ -4,8 +4,8 @@
 [![Platform](https://img.shields.io/badge/Platform-ESP32-green.svg)](https://www.espressif.com/en/products/socs/esp32)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Security](https://img.shields.io/badge/Security-✅%20Safe-brightgreen.svg)
-![Version](https://img.shields.io/badge/Version-v1.6.0-blue.svg)
-![Release Date](https://img.shields.io/badge/Release-2026--09--14-lightgrey.svg)
+![Version](https://img.shields.io/badge/Version-v1.6.1-blue.svg)
+![Release Date](https://img.shields.io/badge/Release-2026--12--21-lightgrey.svg)
 ![Status](https://img.shields.io/badge/Status-Production%20Ready-success.svg)
 
 **A multi-sensor environmental monitoring system based on ESP32**, integrating AM2020DY and SEN66/SEN68 sensors with ILI9341 TFT-LCD display, cloud data upload, and real-time visualization.
@@ -361,6 +361,25 @@ The system supports multiple display modes selected automatically based on detec
 3. **Grafana Cloud**: Add InfluxDB as data source, create dashboards using Flux queries
 4. **ESP32**: Update credentials in `wifi_web.c`, `mqtt_cloud.c`, `influxdb_writer.c`
 
+### Grafana Dashboard Access
+
+本项目实际使用的 Grafana Cloud 仪表盘（多传感器对比）：
+
+```
+https://keenlamb2269.grafana.net/d/jed5pml/sensors-comparison
+```
+
+带时间范围的完整链接（便于直接定位到某段数据）：
+
+```
+https://keenlamb2269.grafana.net/d/jed5pml/sensors-comparison?from=2026-12-07T01:54:27.764Z&to=2026-12-07T02:09:27.764Z&timezone=browser
+```
+
+说明：
+- Dashboard UID: `jed5pml`，Slug: `sensors-comparison`，实例: `keenlamb2269`
+- URL 中的 `from` / `to` 是固定时间窗口快照；要看实时数据请去掉这两个参数，或改用 `from=now-15m&to=now`
+- 数据源为 InfluxDB Cloud 的 `sensor_data` 桶，measurement: `am2020dy` / `sen66` / `sen68` / `uart`
+
 ### Grafana Dashboard Tips
 - **XY Chart**: Sensor correlation analysis (e.g., AM2020DY PM2.5 vs SEN68 PM2.5)
 - **Stat Panels**: Real-time latest values display
@@ -457,6 +476,22 @@ const INFLUXDB_TOKEN = 'your_api_token';
 ---
 
 ## 📋 更新日志 (Changelog)
+
+### [v1.6.1] - 2026-12-21
+
+#### 🐛 修复 AM2020DY 数据突变（重要）
+- ✅ **杜绝垃圾上报**：双 I2C 模式下读取失败时不再上报未初始化栈内存，改为「last-good」保持（沿用最近一次有效数据），屏幕与云端不再出现随机突跳
+- ✅ **读取节奏修正**：主循环实际周期从 ~3.7s 修正为 20s（此前误用 LED 闪烁间隔作为采集间隔），与日志声明一致，上报频率受控
+- ✅ **驱动层重试**：Product Name / 测量命令的发送、读帧、校验失败均支持最多 3 次自动重试，缓解模块上电不同步导致的偶发检测失败
+- ✅ **无效值过滤**：测量帧中的 0xFFFF / 0x7FFF / 0x8000 视为无效并自动重试，不再原样上报异常读数
+
+#### 🛠️ 稳定性
+- ✅ **InfluxDB 写入优化**：DNS 缓存（TTL 5 分钟）+ 最多 3 次重试 + 连续成功后跳过预检，减少网络抖动影响
+- ✅ **UART 传感器在线检测**：初始化后 1.2s 内未收到数据则判定未连接并自动禁用 UART，避免持续误报
+- ✅ **I2C 总线保护**：AM2020 检测失败时不再强行复位共享 I2C 总线，避免干扰同总线上的 SEN 传感器
+
+#### 📝 文档
+- ✅ README 新增 Grafana Cloud 仪表盘访问方式与带时间范围的链接说明
 
 ### [v1.6.0] - 2026-09-14
 

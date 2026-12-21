@@ -6,6 +6,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "lwip/netdb.h"
@@ -116,8 +117,110 @@ static const char *TAG = "influxdb";
 #define INFLUXDB_TASK_PRIO   5
 #define INFLUXDB_QUEUE_LEN   16
 
+#define MAX_RETRY_ATTEMPTS       3
+#define RETRY_BASE_DELAY_MS     1000
+#define DNS_CACHE_TTL_MS       300000
+#define SUCCESS_THRESHOLD       3
+
 static char s_write_url[256];
 static QueueHandle_t s_queue = NULL;
+
+static char s_cached_ip[16] = {0};
+static int64_t s_dns_cache_time = 0;
+static int s_consecutive_successes = 0;
+static bool s_skip_dns_check = false;
+
+static bool dns_is_cached(void)
+{
+    if (s_cached_ip[0] == '\0') {
+        return false;
+    }
+    int64_t now = esp_timer_get_time() / 1000;
+    return (now - s_dns_cache_time) < DNS_CACHE_TTL_MS;
+}
+
+static bool resolve_dns_with_cache(const char *hostname, char *ip_out, size_t ip_len)
+{
+    if (dns_is_cached()) {
+        strncpy(ip_out, s_cached_ip, ip_len - 1);
+        ip_out[ip_len - 1] = '\0';
+        return true;
+    }
+
+    struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
+    struct addrinfo *res = NULL;
+    int rc = getaddrinfo(hostname, NULL, &hints, &res);
+
+    if (rc == 0 && res != NULL) {
+        struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
+        const char *ip = inet_ntoa(sa->sin_addr);
+        strncpy(s_cached_ip, ip, sizeof(s_cached_ip) - 1);
+        s_cached_ip[sizeof(s_cached_ip) - 1] = '\0';
+        s_dns_cache_time = esp_timer_get_time() / 1000;
+
+        strncpy(ip_out, s_cached_ip, ip_len - 1);
+        ip_out[ip_len - 1] = '\0';
+
+        ESP_LOGI(TAG, "DNS cached: %s -> %s (TTL=%ds)", hostname, s_cached_ip, DNS_CACHE_TTL_MS / 1000);
+        freeaddrinfo(res);
+        return true;
+    } else {
+        ESP_LOGW(TAG, "DNS resolution failed: %s (error %d)", hostname, rc);
+        if (rc == 202 && s_consecutive_successes >= SUCCESS_THRESHOLD) {
+            ESP_LOGI(TAG, "DNS error 202 but connection stable, skipping future pre-checks");
+            s_skip_dns_check = true;
+        }
+        return false;
+    }
+}
+
+static void invalidate_dns_cache(void)
+{
+    s_cached_ip[0] = '\0';
+    s_dns_cache_time = 0;
+    s_consecutive_successes = 0;
+    s_skip_dns_check = false;
+    ESP_LOGW(TAG, "DNS cache invalidated - will resolve on next request");
+}
+
+static esp_err_t perform_http_request(const char *body, int body_len, int attempt)
+{
+    esp_http_client_config_t config = {
+        .url = s_write_url,
+        .method = HTTP_METHOD_POST,
+        .timeout_ms = 15000 + (attempt * 5000),
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client) {
+        return ESP_FAIL;
+    }
+
+    esp_http_client_set_header(client, "Authorization", "Token " INFLUXDB_TOKEN);
+    esp_http_client_set_header(client, "Content-Type", "text/plain; charset=utf-8");
+    esp_http_client_set_post_field(client, body, body_len);
+
+    esp_err_t err = esp_http_client_perform(client);
+
+    if (err == ESP_OK) {
+        int status = esp_http_client_get_status_code(client);
+        if (status == 204) {
+            s_consecutive_successes++;
+            ESP_LOGI(TAG, "✅ Data written to InfluxDB (success #%d)", s_consecutive_successes);
+        } else {
+            s_consecutive_successes = 0;
+            ESP_LOGW(TAG, "InfluxDB returned status %d (attempt %d/%d)", status, attempt + 1, MAX_RETRY_ATTEMPTS);
+            err = ESP_FAIL;
+        }
+    } else {
+        s_consecutive_successes = 0;
+        ESP_LOGW(TAG, "HTTP request failed: %s (attempt %d/%d)", esp_err_to_name(err), attempt + 1, MAX_RETRY_ATTEMPTS);
+    }
+
+    esp_http_client_cleanup(client);
+    return err;
+}
 
 static void influxdb_task(void *pvParameters)
 {
@@ -173,50 +276,50 @@ static void influxdb_task(void *pvParameters)
             continue;
         }
 
-        ESP_LOGI(TAG, "Sending to URL: %s", s_write_url);
-
-        {
-            struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
-            struct addrinfo *res = NULL;
-            int rc = getaddrinfo(INFLUXDB_HOST, NULL, &hints, &res);
-            if (rc == 0 && res != NULL) {
-                char ip_str[16];
-                struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
-                snprintf(ip_str, sizeof(ip_str), "%s", inet_ntoa(sa->sin_addr));
-                ESP_LOGI(TAG, "DNS resolved: %s -> %s", INFLUXDB_HOST, ip_str);
-                freeaddrinfo(res);
+        if (!s_skip_dns_check) {
+            char ip_str[16] = {0};
+            if (resolve_dns_with_cache(INFLUXDB_HOST, ip_str, sizeof(ip_str))) {
+                ESP_LOGD(TAG, "📡 Sending to InfluxDB (%s)...", ip_str);
             } else {
-                ESP_LOGW(TAG, "DNS pre-check failed: getaddrinfo returned %d", rc);
-            }
-        }
-
-        esp_http_client_config_t config = {
-            .url = s_write_url,
-            .method = HTTP_METHOD_POST,
-            .timeout_ms = 15000,
-            .crt_bundle_attach = esp_crt_bundle_attach,
-        };
-
-        esp_http_client_handle_t client = esp_http_client_init(&config);
-
-        esp_http_client_set_header(client, "Authorization", "Token " INFLUXDB_TOKEN);
-        esp_http_client_set_header(client, "Content-Type", "text/plain; charset=utf-8");
-        esp_http_client_set_post_field(client, body, total_len);
-
-        esp_err_t err = esp_http_client_perform(client);
-
-        if (err == ESP_OK) {
-            int status = esp_http_client_get_status_code(client);
-            if (status == 204) {
-                ESP_LOGI(TAG, "Data written to InfluxDB successfully");
-            } else {
-                ESP_LOGW(TAG, "InfluxDB write returned status %d", status);
+                ESP_LOGW(TAG, "⚠️  DNS resolution failed, will retry HTTP anyway");
             }
         } else {
-            ESP_LOGW(TAG, "InfluxDB write failed: %s", esp_err_to_name(err));
+            ESP_LOGD(TAG, "📡 Sending to InfluxDB (DNS check skipped)...");
         }
 
-        esp_http_client_cleanup(client);
+        esp_err_t final_err = ESP_FAIL;
+        bool success = false;
+
+        for (int attempt = 0; attempt < MAX_RETRY_ATTEMPTS; attempt++) {
+            if (attempt > 0) {
+                int delay_ms = RETRY_BASE_DELAY_MS * (1 << (attempt - 1));
+                delay_ms = (delay_ms > 10000) ? 10000 : delay_ms;
+                ESP_LOGW(TAG, "⏳ Retrying in %dms... (attempt %d/%d)", delay_ms, attempt + 1, MAX_RETRY_ATTEMPTS);
+                vTaskDelay(pdMS_TO_TICKS(delay_ms));
+
+                if (!s_skip_dns_check && !dns_is_cached()) {
+                    char ip_str[16] = {0};
+                    resolve_dns_with_cache(INFLUXDB_HOST, ip_str, sizeof(ip_str));
+                }
+            }
+
+            final_err = perform_http_request(body, total_len, attempt);
+
+            if (final_err == ESP_OK) {
+                success = true;
+                break;
+            }
+
+            if (final_err == ESP_ERR_HTTP_CONNECT || 
+                final_err == ESP_ERR_HTTP_WRITE_DATA ||
+                final_err == ESP_ERR_HTTP_CONNECTING) {
+                invalidate_dns_cache();
+            }
+        }
+
+        if (!success) {
+            ESP_LOGE(TAG, "❌ Failed after %d attempts, dropping data", MAX_RETRY_ATTEMPTS);
+        }
     }
 }
 
@@ -242,9 +345,12 @@ esp_err_t influxdb_writer_init(void)
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "InfluxDB writer initialized");
-    ESP_LOGI(TAG, "  URL: %s", INFLUXDB_URL);
-    ESP_LOGI(TAG, "  Org: %s, Bucket: %s", INFLUXDB_ORG, INFLUXDB_BUCKET);
+    ESP_LOGI(TAG, "🚀 InfluxDB writer initialized with smart retry:");
+    ESP_LOGI(TAG, "  📡 URL: %s", INFLUXDB_URL);
+    ESP_LOGI(TAG, "  🏢 Org: %s, Bucket: %s", INFLUXDB_ORG, INFLUXDB_BUCKET);
+    ESP_LOGI(TAG, "  🔄 Max retries: %d with exponential backoff", MAX_RETRY_ATTEMPTS);
+    ESP_LOGI(TAG, "  💾 DNS cache TTL: %ds", DNS_CACHE_TTL_MS / 1000);
+    ESP_LOGI(TAG, "  ✅ Auto-skip DNS check after %d consecutive successes", SUCCESS_THRESHOLD);
 
     return ESP_OK;
 }

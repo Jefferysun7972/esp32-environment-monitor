@@ -62,7 +62,24 @@ bool uart_sensor_init(void)
         return false;
     }
 
-    ESP_LOGI(TAG, "UART sensor initialized successfully");
+    size_t buf_len = 0;
+    bool present = false;
+    for (int i = 0; i < 12; i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        uart_get_buffered_data_len(UART_SENSOR_PORT, &buf_len);
+        if (buf_len >= 44) {
+            present = true;
+            break;
+        }
+    }
+
+    if (!present) {
+        ESP_LOGW(TAG, "No UART data within 1.2s - sensor not connected, UART disabled");
+        uart_driver_delete(UART_SENSOR_PORT);
+        return false;
+    }
+
+    ESP_LOGI(TAG, "UART sensor initialized successfully (%u bytes buffered)", (unsigned)buf_len);
     return true;
 }
 

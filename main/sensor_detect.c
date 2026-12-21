@@ -10,7 +10,6 @@
 #include <string.h>
 #include "esp_log.h"
 #include "driver/i2c_master.h"
-#include "i2c_manager.h"
 #include "am2020dy.h"
 
 static const char* TAG = "sensor_detect";
@@ -48,8 +47,6 @@ int detect_am2020dy(i2c_master_dev_handle_t *out_handle) {
         ESP_LOGE(TAG, "❌ AM2020DY not responding");
         i2c_master_bus_rm_device(*out_handle);
         *out_handle = NULL;
-        /* Reset bus to recover from failed transaction state */
-        i2c_master_bus_reset(i2c_manager_get_bus_handle());
         return -1;
     }
 

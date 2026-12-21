@@ -164,6 +164,10 @@ static bool read_and_display_am2020dy_data(void)
 {
     am2020dy_data_t data;
 
+    if (!g_am2020dy_ready || s_am2020dy_dev_handle == NULL) {
+        return false;
+    }
+
     if (am2020dy_read_measurement(s_am2020dy_dev_handle, &data) != ESP_OK) {
         ESP_LOGW(TAG, "Failed to read AM2020DY data");
         return false;
@@ -312,13 +316,24 @@ static void init_sen_sensor(void)
 
 static bool read_and_display_dual_data(void)
 {
-    am2020dy_data_t a_data;
+    static am2020dy_data_t s_am_last = {0};
+    static bool s_am_last_valid = false;
+
+    am2020dy_data_t a_data = {0};
     uint16_t s_pm1, s_pm25, s_pm4, s_pm10;
     int16_t s_hum, s_temp, s_voc, s_nox;
     uint16_t s_hcho = 0, s_co2 = 0;
 
-    bool a_ok = (am2020dy_read_measurement(s_am2020dy_dev_handle, &a_data) == ESP_OK);
     bool s_ok = false;
+    bool a_ok = g_am2020dy_ready && (s_am2020dy_dev_handle != NULL) &&
+                (am2020dy_read_measurement(s_am2020dy_dev_handle, &a_data) == ESP_OK);
+    if (a_ok) {
+        s_am_last = a_data;
+        s_am_last_valid = true;
+    } else if (s_am_last_valid) {
+        a_data = s_am_last;
+        ESP_LOGW(TAG, "AM2020DY read failed - using last known values");
+    }
 
     if (g_sen_type == 66) {
         s_ok = (sen66_read_measured_values_as_integers(
@@ -740,7 +755,7 @@ void app_main(void)
         } else {
             s_led_state = !s_led_state;
             blink_led();
-            vTaskDelay(pdMS_TO_TICKS(BLINK_INTERVAL_NORMAL));
+            vTaskDelay(pdMS_TO_TICKS(SENSOR_READ_PERIOD_MS));
         }
     }
 }
