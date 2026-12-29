@@ -29,6 +29,10 @@ mqtt_config.h
 influxdb_config.h
 *config_local.*
 
+# 本地真实凭证文件 (含 WiFi/MQTT/InfluxDB 密码，禁止提交)
+credentials.local.h
+credentials.local.h.backup.*
+
 # -------------------------------------------
 # 📦 ESP-IDF 编译产物
 # -------------------------------------------
